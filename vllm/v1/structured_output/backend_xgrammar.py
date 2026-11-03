@@ -107,7 +107,7 @@ class XgrammarBackend(StructuredOutputBackend):
         # Upd. this bug was fixed in xgrammar main branch on Oct 8, 2026
         # and will be available in next release.
         # So, remove this comment once xgrammar updates to v0.2.9
-        separators = (",", ":") if self.disable_any_whitespace else None
+        separators = (", ", ": ") if self.disable_any_whitespace else None
         if request_type == StructuredOutputOptions.JSON:
             ctx = self.compiler.compile_json_schema(
                 grammar_spec,
