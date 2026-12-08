@@ -373,7 +373,20 @@ def test_rejection_names_each_tool_that_shares_a_schema(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "parameters", [{"type": "string"}, {}], ids=["string", "empty"]
+    "parameters",
+    [
+        pytest.param({"type": "string"}, id="string"),
+        # These compile, but admit a value without the braces the parser needs.
+        pytest.param({}, id="empty"),
+        pytest.param(
+            {"type": ["object", "null"], "properties": {"a": {"type": "string"}}},
+            id="object_or_null",
+        ),
+        pytest.param(
+            {"anyOf": [{"type": "object"}, {"type": "string"}]},
+            id="any_of_object_or_string",
+        ),
+    ],
 )
 def test_strict_tool_with_non_object_parameters_is_rejected(parameters, monkeypatch):
     monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
@@ -383,6 +396,23 @@ def test_strict_tool_with_non_object_parameters_is_rejected(parameters, monkeypa
         match="is strict, but its parameters schema is not an object schema",
     ):
         _composed_parser().adjust_request(request)
+
+
+_CITY = {"properties": {"city": {"type": "string"}}, "required": ["city"]}
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        pytest.param({"type": ["object"], **_CITY}, id="type_list"),
+        pytest.param(_CITY, id="properties_without_type"),
+        pytest.param({"anyOf": [{"type": "object", **_CITY}]}, id="any_of_objects"),
+    ],
+)
+def test_strict_tool_with_an_object_schema_variant_is_constrained(parameters):
+    tool = _strict_tool("get_weather", parameters)
+    assert _accepts(tool, 'city:<|"|>Paris<|"|>')
+    assert not _accepts(tool, "zzz:1")
 
 
 def test_non_strict_tool_with_unconstrainable_schema_keeps_the_syntax(monkeypatch):

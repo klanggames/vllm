@@ -1257,6 +1257,22 @@ def _gemma4_schema_error(schema_json: str) -> str | None:
     return None
 
 
+def _gemma4_is_object_schema(schema: Any) -> bool:
+    # The braces of a constrained call come from the schema, so a schema that
+    # also admits a string, null or any value lets the model write a call the
+    # parser cannot read.
+    if not isinstance(schema, dict):
+        return False
+    schema_type = schema.get("type")
+    if schema_type is not None:
+        types = schema_type if isinstance(schema_type, list) else [schema_type]
+        return bool(types) and all(t == "object" for t in types)
+    if "properties" in schema:
+        return True
+    branches = schema.get("anyOf")
+    return bool(branches) and all(_gemma4_is_object_schema(b) for b in branches)
+
+
 def _gemma4_call_tag(tool: FunctionToolParam) -> TagFormat:
     function = tool.function
     params = get_function_parameters(function)
@@ -1264,7 +1280,7 @@ def _gemma4_call_tag(tool: FunctionToolParam) -> TagFormat:
     # without parameters.
     if not isinstance(params, dict):
         return _gemma4_syntax_only_tag(function.name)
-    if params.get("type") != "object":
+    if not _gemma4_is_object_schema(params):
         raise VLLMValidationError(
             f"Tool {function.name!r} is strict, but its parameters schema is "
             "not an object schema.",
