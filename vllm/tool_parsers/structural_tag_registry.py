@@ -4,6 +4,7 @@
 
 import functools
 import json
+import re
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypeAlias
 
@@ -39,15 +40,13 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionToolsParam,
 )
-from vllm.logger import init_logger
+from vllm.exceptions import VLLMValidationError
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 from vllm.tool_parsers.utils import (
     custom_tool_parameters,
     get_function_tools,
     require_function_tools,
 )
-
-logger = init_logger(__name__)
 
 ToolChoice: TypeAlias = (
     Literal["none", "auto", "required"]
@@ -218,7 +217,7 @@ def get_model_structural_tag(
     if not tools:
         return None
     if model == "gemma4":
-        tools = _gemma4_strict_by_default(tools, tool_choice)
+        _gemma4_reject_unconstrainable_strict_tools(tools, tool_choice)
     tools = resolve_tool_strictness(tools, tool_choice, strict_level)
     if tools is None:
         return None
@@ -1240,33 +1239,10 @@ def _gemma4_syntax_only_tag(name: str) -> TagFormat:
     )
 
 
-def _gemma4_strict_by_default(
-    tools: Sequence[ChatCompletionToolsParam | ResponsesTool],
-    tool_choice: ToolChoice,
-) -> Sequence[ChatCompletionToolsParam | ResponsesTool]:
-    if tool_choice == "auto" and not _any_tool_strict(tools):
-        return tools
-    return [
-        _with_tool_strict(tool, True) if _tool_strict_unset(tool) else tool
-        for tool in tools
-    ]
-
-
-def _tool_strict_unset(tool: ChatCompletionToolsParam | ResponsesTool) -> bool:
-    if isinstance(tool, FunctionTool):
-        return tool.strict is None
-    if isinstance(tool, ChatCompletionToolsParam):
-        return tool.function.strict is None
-    return False
-
-
+# Compiled here so that the error names the tool and xgrammar's reason. The
+# engine's own grammar check reports only an invalid structural tag.
 @functools.lru_cache(maxsize=256)
-def _gemma4_schema_compiles(name: str, schema_json: str) -> bool:
-    # The style raises on a shape it cannot express: patternProperties,
-    # propertyNames, a property key that is not an identifier, an invalid
-    # pattern. That reaches the caller as an HTTP 400 on every request
-    # carrying the tool, so probe the schema here and degrade to the
-    # syntax-only tag instead.
+def _gemma4_schema_error(schema_json: str) -> str | None:
     try:
         Grammar.from_structural_tag(
             StructuralTag(
@@ -1279,26 +1255,75 @@ def _gemma4_schema_compiles(name: str, schema_json: str) -> bool:
             )
         )
     except Exception as exc:
-        logger.warning(
-            "Gemma4 cannot constrain the parameters of tool %s (%s); "
-            "its arguments stay unconstrained.",
-            name,
-            " ".join(str(exc).split()),
-        )
+        return re.sub(r"^\[[^\]]*\] \S+:\d+: ", "", " ".join(str(exc).split()))
+    return None
+
+
+_GEMMA4_COMPOSITION_KEYWORDS = ("anyOf", "oneOf", "allOf", "$ref")
+
+
+def _gemma4_is_object_schema(schema: Any) -> bool:
+    # The braces of a constrained call come from the schema, so a schema that
+    # also admits a string, null or any value lets the model write a call the
+    # parser cannot read.
+    if not isinstance(schema, dict):
         return False
-    return True
+    schema_type = schema.get("type")
+    if (schema_type is not None or "properties" in schema) and any(
+        keyword in schema for keyword in _GEMMA4_COMPOSITION_KEYWORDS
+    ):
+        # xgrammar lets these override the type and properties beside them.
+        return False
+    if schema_type is not None:
+        types = schema_type if isinstance(schema_type, list) else [schema_type]
+        return bool(types) and all(t == "object" for t in types)
+    if "properties" in schema:
+        return True
+    branches = schema.get("anyOf")
+    return bool(branches) and all(_gemma4_is_object_schema(b) for b in branches)
+
+
+def _gemma4_parameters_error(params: dict[str, Any]) -> str | None:
+    if not _gemma4_is_object_schema(params):
+        return "its parameters schema is not an object schema."
+    error = _gemma4_schema_error(
+        json.dumps(_gemma4_dictsort_schema(params), sort_keys=True)
+    )
+    if error is not None:
+        return f"Gemma 4 cannot constrain its parameters schema: {error}"
+    return None
+
+
+def _gemma4_reject_unconstrainable_strict_tools(
+    tools: Sequence[ChatCompletionToolsParam | ResponsesTool],
+    tool_choice: ToolChoice,
+) -> None:
+    # Checked before resolve_tool_strictness, which also marks the tools that
+    # --tool-strict-level makes strict. Those keep the syntax-only tag.
+    function_tools, _, _ = normalize_tool_choice(
+        [_dump_tool_for_xgrammar(tool) for tool in tools],
+        _dump_tool_choice_for_xgrammar(tool_choice),
+    )
+    for tool in function_tools:
+        function = tool.function
+        if function.strict is not True or function.parameters is None:
+            continue
+        error = _gemma4_parameters_error(function.parameters)
+        if error is not None:
+            raise VLLMValidationError(
+                f"Tool {function.name!r} is strict, but {error}", parameter="tools"
+            )
 
 
 def _gemma4_call_tag(tool: FunctionToolParam) -> TagFormat:
     function = tool.function
     params = get_function_parameters(function)
-    if not isinstance(params, dict) or params.get("type") != "object":
-        # When strict is False, there are no parameters, or the schema does
-        # not declare an object, constrain the syntax only.
+    # Syntax only for a non-strict tool, a tool without parameters, and a tool
+    # made strict only by --tool-strict-level whose schema cannot be
+    # constrained. The request's own strict tools were checked already.
+    if not isinstance(params, dict) or _gemma4_parameters_error(params) is not None:
         return _gemma4_syntax_only_tag(function.name)
     params = _gemma4_dictsort_schema(params)
-    if not _gemma4_schema_compiles(function.name, json.dumps(params, sort_keys=True)):
-        return _gemma4_syntax_only_tag(function.name)
     return TagFormat(
         begin=f"{_GEMMA4_TOOL_CALL_START}call:{function.name}",
         content=JSONSchemaFormat(
