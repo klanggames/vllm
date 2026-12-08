@@ -216,6 +216,8 @@ def get_model_structural_tag(
     tools = get_structural_tag_tools(model, tools, tool_choice)
     if not tools:
         return None
+    if model == "gemma4":
+        _gemma4_reject_unconstrainable_strict_tools(tools, tool_choice)
     tools = resolve_tool_strictness(tools, tool_choice, strict_level)
     if tools is None:
         return None
@@ -1273,27 +1275,47 @@ def _gemma4_is_object_schema(schema: Any) -> bool:
     return bool(branches) and all(_gemma4_is_object_schema(b) for b in branches)
 
 
+def _gemma4_parameters_error(params: dict[str, Any]) -> str | None:
+    if not _gemma4_is_object_schema(params):
+        return "its parameters schema is not an object schema."
+    error = _gemma4_schema_error(
+        json.dumps(_gemma4_dictsort_schema(params), sort_keys=True)
+    )
+    if error is not None:
+        return f"Gemma 4 cannot constrain its parameters schema: {error}"
+    return None
+
+
+def _gemma4_reject_unconstrainable_strict_tools(
+    tools: Sequence[ChatCompletionToolsParam | ResponsesTool],
+    tool_choice: ToolChoice,
+) -> None:
+    # Checked before resolve_tool_strictness, which also marks the tools that
+    # --tool-strict-level makes strict. Those keep the syntax-only tag.
+    function_tools, _, _ = normalize_tool_choice(
+        [_dump_tool_for_xgrammar(tool) for tool in tools],
+        _dump_tool_choice_for_xgrammar(tool_choice),
+    )
+    for tool in function_tools:
+        function = tool.function
+        if function.strict is not True or function.parameters is None:
+            continue
+        error = _gemma4_parameters_error(function.parameters)
+        if error is not None:
+            raise VLLMValidationError(
+                f"Tool {function.name!r} is strict, but {error}", parameter="tools"
+            )
+
+
 def _gemma4_call_tag(tool: FunctionToolParam) -> TagFormat:
     function = tool.function
     params = get_function_parameters(function)
-    # get_function_parameters returns True for a non-strict tool and for one
-    # without parameters.
-    if not isinstance(params, dict):
+    # Syntax only for a non-strict tool, a tool without parameters, and a tool
+    # made strict only by --tool-strict-level whose schema cannot be
+    # constrained. The request's own strict tools were checked already.
+    if not isinstance(params, dict) or _gemma4_parameters_error(params) is not None:
         return _gemma4_syntax_only_tag(function.name)
-    if not _gemma4_is_object_schema(params):
-        raise VLLMValidationError(
-            f"Tool {function.name!r} is strict, but its parameters schema is "
-            "not an object schema.",
-            parameter="tools",
-        )
     params = _gemma4_dictsort_schema(params)
-    error = _gemma4_schema_error(json.dumps(params, sort_keys=True))
-    if error is not None:
-        raise VLLMValidationError(
-            f"Tool {function.name!r} is strict, but Gemma 4 cannot constrain "
-            f"its parameters schema: {error}",
-            parameter="tools",
-        )
     return TagFormat(
         begin=f"{_GEMMA4_TOOL_CALL_START}call:{function.name}",
         content=JSONSchemaFormat(

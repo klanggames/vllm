@@ -125,13 +125,17 @@ def _request(tool_choice, tools=None, **fields: Any) -> ChatCompletionRequest:
     )
 
 
-def _composed_parser(reasoning_parser: str | None = "gemma4"):
+def _composed_parser(
+    reasoning_parser: str | None = "gemma4", tool_strict_level: str = "auto"
+):
     # The parser the server builds from --tool-call-parser gemma4,
-    # --enable-auto-tool-choice and the given --reasoning-parser.
+    # --enable-auto-tool-choice, the given --reasoning-parser and
+    # --tool-strict-level.
     parser_cls = ParserManager.get_parser(
         tool_parser_name="gemma4",
         reasoning_parser_name=reasoning_parser,
         enable_auto_tools=True,
+        tool_strict_level=tool_strict_level,
     )
     return parser_cls(_VocabTokenizer())
 
@@ -421,6 +425,32 @@ def test_non_strict_tool_with_unconstrainable_schema_keeps_the_syntax(monkeypatc
     request = _composed_parser().adjust_request(_request("required", [tool]))
     grammar = _request_grammar(request)
     assert _is_grammar_accept_string(grammar, _gemma4_call("bad_tool", "x:1"))
+
+
+def test_server_strict_level_keeps_the_syntax_for_an_unconstrainable_tool(
+    monkeypatch,
+):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    tool = _tool("bad_tool", {"a": {"type": "string", "pattern": "(["}}, strict=None)
+    parser = _composed_parser(tool_strict_level="parameter")
+    grammar = _request_grammar(parser.adjust_request(_request("required", [tool])))
+    assert _is_grammar_accept_string(grammar, _gemma4_call("bad_tool", "x:1"))
+
+
+def test_named_choice_ignores_a_strict_tool_it_does_not_name(monkeypatch):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    bad = _strict_tool(
+        "bad_tool",
+        {"type": "object", "properties": {"a": {"type": "string", "pattern": "(["}}},
+    )
+    named = {"type": "function", "function": {"name": "get_weather"}}
+    tools = [_tool("get_weather", {"city": {"type": "string"}}, ["city"]), bad]
+    grammar = _request_grammar(
+        _composed_parser().adjust_request(_request(named, tools))
+    )
+    assert _is_grammar_accept_string(
+        grammar, _gemma4_call("get_weather", 'city:<|"|>Paris<|"|>')
+    )
 
 
 def test_strict_tool_with_length_bounds_stays_constrained_without_them():
