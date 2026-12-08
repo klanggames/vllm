@@ -4,6 +4,7 @@
 
 import functools
 import json
+import re
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypeAlias
 
@@ -39,15 +40,13 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionToolsParam,
 )
-from vllm.logger import init_logger
+from vllm.exceptions import VLLMValidationError
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 from vllm.tool_parsers.utils import (
     custom_tool_parameters,
     get_function_tools,
     require_function_tools,
 )
-
-logger = init_logger(__name__)
 
 ToolChoice: TypeAlias = (
     Literal["none", "auto", "required"]
@@ -1238,13 +1237,10 @@ def _gemma4_syntax_only_tag(name: str) -> TagFormat:
     )
 
 
+# Compiled here so that the error names the tool and xgrammar's reason. The
+# engine's own grammar check reports only an invalid structural tag.
 @functools.lru_cache(maxsize=256)
-def _gemma4_schema_compiles(name: str, schema_json: str) -> bool:
-    # The style raises on a shape it cannot express: patternProperties,
-    # propertyNames, a property key that is not an identifier, an invalid
-    # pattern. That reaches the caller as an HTTP 400 on every request
-    # carrying the tool, so probe the schema here and degrade to the
-    # syntax-only tag instead.
+def _gemma4_schema_error(schema_json: str) -> str | None:
     try:
         Grammar.from_structural_tag(
             StructuralTag(
@@ -1257,26 +1253,31 @@ def _gemma4_schema_compiles(name: str, schema_json: str) -> bool:
             )
         )
     except Exception as exc:
-        logger.warning(
-            "Gemma4 cannot constrain the parameters of tool %s (%s); "
-            "its arguments stay unconstrained.",
-            name,
-            " ".join(str(exc).split()),
-        )
-        return False
-    return True
+        return re.sub(r"^\[[^\]]*\] \S+:\d+: ", "", " ".join(str(exc).split()))
+    return None
 
 
 def _gemma4_call_tag(tool: FunctionToolParam) -> TagFormat:
     function = tool.function
     params = get_function_parameters(function)
-    if not isinstance(params, dict) or params.get("type") != "object":
-        # When strict is False, there are no parameters, or the schema does
-        # not declare an object, constrain the syntax only.
+    # get_function_parameters returns True for a non-strict tool and for one
+    # without parameters.
+    if not isinstance(params, dict):
         return _gemma4_syntax_only_tag(function.name)
+    if params.get("type") != "object":
+        raise VLLMValidationError(
+            f"Tool {function.name!r} is strict, but its parameters schema is "
+            "not an object schema.",
+            parameter="tools",
+        )
     params = _gemma4_dictsort_schema(params)
-    if not _gemma4_schema_compiles(function.name, json.dumps(params, sort_keys=True)):
-        return _gemma4_syntax_only_tag(function.name)
+    error = _gemma4_schema_error(json.dumps(params, sort_keys=True))
+    if error is not None:
+        raise VLLMValidationError(
+            f"Tool {function.name!r} is strict, but Gemma 4 cannot constrain "
+            f"its parameters schema: {error}",
+            parameter="tools",
+        )
     return TagFormat(
         begin=f"{_GEMMA4_TOOL_CALL_START}call:{function.name}",
         content=JSONSchemaFormat(

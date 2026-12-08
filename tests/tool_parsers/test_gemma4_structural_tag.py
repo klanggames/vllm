@@ -21,6 +21,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.parser.gemma4 import Gemma4Parser
 from vllm.parser.parser_manager import ParserManager
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
@@ -243,7 +244,7 @@ def test_gemma4_tool_without_properties_accepts_only_empty_args():
 @pytest.mark.parametrize(
     "function",
     [
-        # a parameters dict that declares no object schema
+        # strict unset, with a parameters dict that declares no object schema
         {"name": "ping", "parameters": {}},
         # strict=False, whatever the schema says
         {
@@ -256,6 +257,8 @@ def test_gemma4_tool_without_properties_accepts_only_empty_args():
         },
         # no parameters at all
         {"name": "ping"},
+        # strict, without parameters
+        {"name": "ping", "strict": True},
     ],
 )
 def test_gemma4_unconstrainable_parameters_still_force_the_syntax(function: dict):
@@ -284,6 +287,10 @@ def test_gemma4_unconstrainable_parameters_still_force_the_syntax(function: dict
             },
             id="non_identifier_key",
         ),
+        pytest.param(
+            {"type": "object", "propertyNames": {"pattern": "^[a-z]+$"}},
+            id="propertyNames",
+        ),
     ],
 )
 def test_gemma4_schema_with_bare_key_patterns_stays_constrained(
@@ -307,6 +314,92 @@ def test_gemma4_schema_with_bare_key_patterns_stays_constrained(
             )
         )
     )
+
+
+def _strict_tool(name: str, parameters: dict[str, Any]) -> ChatCompletionToolsParam:
+    return ChatCompletionToolsParam(
+        type="function",
+        function={"name": name, "strict": True, "parameters": parameters},
+    )
+
+
+@pytest.mark.parametrize(
+    "schema,reason",
+    [
+        (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string", "pattern": "(["}},
+            },
+            "Regex parsing error at position 3: Unclosed '['",
+        ),
+        (
+            {"type": "object", "properties": {"p": {"$ref": "#/$defs/Nope"}}},
+            "Cannot find field $defs in #/$defs/Nope",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"l": {"type": "array", "minItems": 3, "maxItems": 1}},
+            },
+            "minItems is greater than maxItems: 3 > 1",
+        ),
+    ],
+    ids=["invalid_pattern", "missing_ref", "min_items_above_max"],
+)
+def test_strict_tool_with_unconstrainable_schema_is_rejected(
+    schema, reason, monkeypatch
+):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    tool = _strict_tool("bad_tool", schema)
+    with pytest.raises(VLLMValidationError) as exc:
+        _composed_parser().adjust_request(_request("required", [tool]))
+    assert str(exc.value).startswith(
+        "Tool 'bad_tool' is strict, but Gemma 4 cannot constrain its parameters "
+        f"schema: {reason}"
+    )
+
+
+def test_rejection_names_each_tool_that_shares_a_schema(monkeypatch):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    schema = {
+        "type": "object",
+        "properties": {"n": {"type": "integer", "minimum": 5, "maximum": 1}},
+    }
+    for name in ("first_tool", "second_tool"):
+        request = _request("required", [_strict_tool(name, schema)])
+        with pytest.raises(VLLMValidationError, match=f"Tool '{name}' is strict"):
+            _composed_parser().adjust_request(request)
+
+
+@pytest.mark.parametrize(
+    "parameters", [{"type": "string"}, {}], ids=["string", "empty"]
+)
+def test_strict_tool_with_non_object_parameters_is_rejected(parameters, monkeypatch):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    request = _request("required", [_strict_tool("bad_tool", parameters)])
+    with pytest.raises(
+        VLLMValidationError,
+        match="is strict, but its parameters schema is not an object schema",
+    ):
+        _composed_parser().adjust_request(request)
+
+
+def test_non_strict_tool_with_unconstrainable_schema_keeps_the_syntax(monkeypatch):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    tool = _tool("bad_tool", {"a": {"type": "string", "pattern": "(["}}, strict=False)
+    request = _composed_parser().adjust_request(_request("required", [tool]))
+    grammar = _request_grammar(request)
+    assert _is_grammar_accept_string(grammar, _gemma4_call("bad_tool", "x:1"))
+
+
+def test_strict_tool_with_length_bounds_stays_constrained_without_them():
+    # The gemma style drops minLength/maxLength from tool-call strings, so a
+    # declared bound neither fails the request nor limits the value.
+    tool = _tool("rename", {"name": {"type": "string", "maxLength": 3}}, ["name"])
+    (call_tag,) = _call_tags([tool])
+    assert isinstance(call_tag.content, JSONSchemaFormat)
+    assert _accepts(tool, 'name:<|"|>longer than three<|"|>')
 
 
 def test_gemma4_compilable_schema_keeps_the_constrained_path():
