@@ -59,7 +59,7 @@ def _tool(
     name: str,
     properties: dict[str, Any],
     required: list[str] | None = None,
-    strict: bool | None = None,
+    strict: bool | None = True,
 ) -> ChatCompletionToolsParam:
     parameters: dict[str, Any] = {"type": "object", "properties": properties}
     if required is not None:
@@ -165,7 +165,7 @@ def test_gemma4_registered_as_vllm_builtin():
 def test_gemma4_auto_without_strict_is_unconstrained():
     tag = get_model_structural_tag(
         model="gemma4",
-        tools=_gemma4_tools(),
+        tools=[_tool("get_weather", {"city": {"type": "string"}}, strict=None)],
         tool_choice="auto",
         reasoning=False,
     )
@@ -291,7 +291,8 @@ def test_gemma4_schema_with_bare_key_patterns_stays_constrained(
 ):
     monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
     tool = ChatCompletionToolsParam(
-        type="function", function={"name": "book_room", "parameters": parameters}
+        type="function",
+        function={"name": "book_room", "strict": True, "parameters": parameters},
     )
     (call_tag,) = _call_tags([tool])
     assert call_tag.begin == "<|tool_call>call:book_room"
@@ -320,6 +321,7 @@ def test_gemma4_open_parameter_bag_constrains_only_the_declared_key():
         type="function",
         function={
             "name": "do_action",
+            "strict": True,
             "parameters": {
                 "type": "object",
                 "properties": {"action_id": {"type": "string"}},
@@ -521,6 +523,28 @@ def test_auto_without_parallel_tool_calls_allows_one_call(
     call = _gemma4_call("get_weather", 'city:<|"|>Paris<|"|>')
     assert _is_grammar_accept_string(grammar, call)
     assert not _is_grammar_accept_string(grammar, call + call)
+
+
+def test_required_without_strict_constrains_only_the_call_syntax(monkeypatch):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    tools = [_tool("get_weather", {"city": {"type": "string"}}, ["city"], strict=None)]
+    request = _composed_parser().adjust_request(_request("required", tools))
+    grammar = _request_grammar(request)
+    assert _is_grammar_accept_string(grammar, _gemma4_call("get_weather", "zzz:1"))
+    assert not _is_grammar_accept_string(grammar, "text")
+
+
+def test_auto_with_mixed_strictness_constrains_only_the_strict_tool(monkeypatch):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    tools = [
+        _tool("get_weather", {"city": {"type": "string"}}, ["city"]),
+        _tool("run_command", {"command": {"type": "string"}}, ["command"], strict=None),
+    ]
+    request = _composed_parser().adjust_request(_request("auto", tools))
+    grammar = _request_grammar(request)
+    assert _is_grammar_accept_string(grammar, "free text")
+    assert _is_grammar_accept_string(grammar, _gemma4_call("run_command", "zzz:1"))
+    assert not _is_grammar_accept_string(grammar, _gemma4_call("get_weather", "zzz:1"))
 
 
 def test_tool_parser_builds_structural_tag_for_delegating_path(monkeypatch):
