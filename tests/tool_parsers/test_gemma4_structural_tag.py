@@ -248,8 +248,6 @@ def test_gemma4_tool_without_properties_accepts_only_empty_args():
 @pytest.mark.parametrize(
     "function",
     [
-        # strict unset, with a parameters dict that declares no object schema
-        {"name": "ping", "parameters": {}},
         # strict=False, whatever the schema says
         {
             "name": "ping",
@@ -425,6 +423,7 @@ def test_non_strict_tool_with_unconstrainable_schema_keeps_the_syntax(monkeypatc
     request = _composed_parser().adjust_request(_request("required", [tool]))
     grammar = _request_grammar(request)
     assert _is_grammar_accept_string(grammar, _gemma4_call("bad_tool", "x:1"))
+    assert not _is_grammar_accept_string(grammar, "text")
 
 
 def test_server_strict_level_keeps_the_syntax_for_an_unconstrainable_tool(
@@ -664,18 +663,37 @@ def test_auto_with_json_reply_allows_the_reply_or_a_call(reasoning_parser, monke
 
 
 @_REASONING_PARSERS
-def test_auto_without_parallel_tool_calls_allows_one_call(
-    reasoning_parser, monkeypatch
+@pytest.mark.parametrize("strict", [True, None], ids=["strict", "strict-unset"])
+@pytest.mark.parametrize("tool_choice", ["required", "auto"])
+def test_without_parallel_tool_calls_allows_one_call(
+    tool_choice, strict, reasoning_parser, monkeypatch
 ):
     monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
-    tools = [_tool("get_weather", {"city": {"type": "string"}}, ["city"], strict=True)]
+    tools = [_tool("get_weather", {"city": {"type": "string"}}, ["city"], strict)]
     request = _composed_parser(reasoning_parser).adjust_request(
-        _request("auto", tools, parallel_tool_calls=False)
+        _request(tool_choice, tools, parallel_tool_calls=False)
     )
     grammar = _request_grammar(request)
     call = _gemma4_call("get_weather", 'city:<|"|>Paris<|"|>')
     assert _is_grammar_accept_string(grammar, call)
     assert not _is_grammar_accept_string(grammar, call + call)
+    text_accepted = _is_grammar_accept_string(grammar, "free text")
+    assert text_accepted == (tool_choice == "auto")
+    bad_call = _gemma4_call("get_weather", "zzz:1")
+    assert _is_grammar_accept_string(grammar, bad_call) == (strict is None)
+
+
+@_REASONING_PARSERS
+def test_auto_with_json_reply_and_no_strict_tool_keeps_only_the_reply(
+    reasoning_parser, monkeypatch
+):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    tools = [_tool("get_weather", {"city": {"type": "string"}}, ["city"], strict=None)]
+    request = _composed_parser(reasoning_parser).adjust_request(
+        _request("auto", tools, response_format=_JSON_REPLY)
+    )
+    assert request.structured_outputs is None
+    assert request.response_format is not None
 
 
 def test_required_without_strict_constrains_only_the_call_syntax(monkeypatch):
@@ -697,6 +715,9 @@ def test_auto_with_mixed_strictness_constrains_only_the_strict_tool(monkeypatch)
     grammar = _request_grammar(request)
     assert _is_grammar_accept_string(grammar, "free text")
     assert _is_grammar_accept_string(grammar, _gemma4_call("run_command", "zzz:1"))
+    assert _is_grammar_accept_string(
+        grammar, _gemma4_call("get_weather", 'city:<|"|>Paris<|"|>')
+    )
     assert not _is_grammar_accept_string(grammar, _gemma4_call("get_weather", "zzz:1"))
 
 
@@ -707,11 +728,9 @@ def test_tool_parser_builds_structural_tag_for_delegating_path(monkeypatch):
     assert isinstance(tag, StructuralTag)
 
 
-def test_parse_extracts_text_spelled_markers_with_token_ids(monkeypatch):
-    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+def test_parse_extracts_text_spelled_markers_with_token_ids():
     parser = Gemma4Parser(_VocabTokenizer())
     request = _request("required")
-    parser.adjust_request(request)
     out = '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>'
     ids = [ord(c) for c in out]
     reasoning, content, tool_calls = parser.parse(
