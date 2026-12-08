@@ -22,6 +22,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.parser.gemma4 import Gemma4Parser
+from vllm.parser.parser_manager import ParserManager
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tool_parsers.gemma4_engine_tool_parser import Gemma4EngineToolParser
 from vllm.tool_parsers.structural_tag_registry import (
@@ -109,7 +110,7 @@ def _call_tags(tools: list[ChatCompletionToolsParam]) -> list[TagFormat]:
     return calls.tags
 
 
-def _request(tool_choice, tools=None) -> ChatCompletionRequest:
+def _request(tool_choice, tools=None, **fields: Any) -> ChatCompletionRequest:
     # Send the tools as raw dicts, the same shape as on the wire.
     return ChatCompletionRequest(
         model="gemma4",
@@ -119,7 +120,40 @@ def _request(tool_choice, tools=None) -> ChatCompletionRequest:
             for t in (tools if tools is not None else _gemma4_tools())
         ],
         tool_choice=tool_choice,
+        **fields,
     )
+
+
+def _composed_parser(reasoning_parser: str | None = "gemma4"):
+    # The parser the server builds from --tool-call-parser gemma4,
+    # --enable-auto-tool-choice and the given --reasoning-parser.
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="gemma4",
+        reasoning_parser_name=reasoning_parser,
+        enable_auto_tools=True,
+    )
+    return parser_cls(_VocabTokenizer())
+
+
+def _request_grammar(request: ChatCompletionRequest) -> Grammar:
+    return Grammar.from_structural_tag(request.structured_outputs.structural_tag)
+
+
+_JSON_REPLY = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "reply",
+        "schema": {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+        },
+    },
+}
+
+_REASONING_PARSERS = pytest.mark.parametrize(
+    "reasoning_parser", ["gemma4", None], ids=["gemma4-reasoning", "tools-only"]
+)
 
 
 def test_gemma4_registered_as_vllm_builtin():
@@ -263,8 +297,7 @@ def test_gemma4_schema_with_bare_key_patterns_stays_constrained(
     assert call_tag.begin == "<|tool_call>call:book_room"
     assert isinstance(call_tag.content, JSONSchemaFormat)
 
-    parser = Gemma4Parser(_DummyTokenizer())
-    request = parser.adjust_request(_request("required", [tool]))
+    request = _composed_parser().adjust_request(_request("required", [tool]))
     # Raises VLLMValidationError -> HTTP 400 if the tag does not compile.
     validate_xgrammar_grammar(
         SamplingParams(
@@ -434,30 +467,60 @@ def test_gemma4_forced_tool_choice_builds_single_mandatory_call():
     assert not _is_grammar_accept_string(grammar, "just text")
 
 
-def test_unified_parser_attaches_structural_tag_for_required(monkeypatch):
+@_REASONING_PARSERS
+def test_composed_parser_attaches_structural_tag_for_required(
+    reasoning_parser, monkeypatch
+):
     monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
-    parser = Gemma4Parser(_DummyTokenizer())
-    request = parser.adjust_request(_request("required"))
+    request = _composed_parser(reasoning_parser).adjust_request(_request("required"))
     assert request.structured_outputs is not None
     assert request.structured_outputs.structural_tag is not None
     assert '"style": "gemma"' in request.structured_outputs.structural_tag
     assert request.skip_special_tokens is False
 
 
-def test_unified_parser_attaches_structural_tag_for_named(monkeypatch):
+def test_composed_parser_attaches_structural_tag_for_named(monkeypatch):
     monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
-    parser = Gemma4Parser(_DummyTokenizer())
-    request = parser.adjust_request(
+    request = _composed_parser().adjust_request(
         _request({"type": "function", "function": {"name": "get_weather"}})
     )
     assert request.structured_outputs is not None
     assert request.structured_outputs.structural_tag is not None
 
 
-def test_unified_parser_leaves_none_tool_choice_unconstrained():
-    parser = Gemma4Parser(_DummyTokenizer())
-    request = parser.adjust_request(_request("none"))
+def test_composed_parser_leaves_none_tool_choice_unconstrained():
+    request = _composed_parser().adjust_request(_request("none"))
     assert request.structured_outputs is None
+
+
+@_REASONING_PARSERS
+def test_auto_with_json_reply_allows_the_reply_or_a_call(reasoning_parser, monkeypatch):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    tools = [_tool("get_weather", {"city": {"type": "string"}}, ["city"], strict=True)]
+    request = _composed_parser(reasoning_parser).adjust_request(
+        _request("auto", tools, response_format=_JSON_REPLY)
+    )
+    grammar = _request_grammar(request)
+    assert _is_grammar_accept_string(grammar, '{"answer": "x"}')
+    assert _is_grammar_accept_string(
+        grammar, _gemma4_call("get_weather", 'city:<|"|>Paris<|"|>')
+    )
+    assert not _is_grammar_accept_string(grammar, "free text")
+
+
+@_REASONING_PARSERS
+def test_auto_without_parallel_tool_calls_allows_one_call(
+    reasoning_parser, monkeypatch
+):
+    monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
+    tools = [_tool("get_weather", {"city": {"type": "string"}}, ["city"], strict=True)]
+    request = _composed_parser(reasoning_parser).adjust_request(
+        _request("auto", tools, parallel_tool_calls=False)
+    )
+    grammar = _request_grammar(request)
+    call = _gemma4_call("get_weather", 'city:<|"|>Paris<|"|>')
+    assert _is_grammar_accept_string(grammar, call)
+    assert not _is_grammar_accept_string(grammar, call + call)
 
 
 def test_tool_parser_builds_structural_tag_for_delegating_path(monkeypatch):
