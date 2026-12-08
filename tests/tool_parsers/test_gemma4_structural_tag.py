@@ -318,6 +318,13 @@ def test_gemma4_schema_with_bare_key_patterns_stays_constrained(
     )
 
 
+_ANY_OF_REQUIRED = {
+    "type": "object",
+    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+    "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+}
+
+
 def _strict_tool(name: str, parameters: dict[str, Any]) -> ChatCompletionToolsParam:
     return ChatCompletionToolsParam(
         type="function",
@@ -388,6 +395,12 @@ def test_rejection_names_each_tool_that_shares_a_schema(monkeypatch):
             {"anyOf": [{"type": "object"}, {"type": "string"}]},
             id="any_of_object_or_string",
         ),
+        # A root composition keyword overrides the root type and properties.
+        pytest.param(_ANY_OF_REQUIRED, id="object_with_any_of"),
+        pytest.param(
+            {"properties": {"a": {"type": "string"}}, "anyOf": [{"type": "string"}]},
+            id="properties_with_any_of_string",
+        ),
     ],
 )
 def test_strict_tool_with_non_object_parameters_is_rejected(parameters, monkeypatch):
@@ -426,14 +439,33 @@ def test_non_strict_tool_with_unconstrainable_schema_keeps_the_syntax(monkeypatc
     assert not _is_grammar_accept_string(grammar, "text")
 
 
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string", "pattern": "(["}},
+            },
+            id="invalid_pattern",
+        ),
+        pytest.param(_ANY_OF_REQUIRED, id="object_with_any_of"),
+    ],
+)
 def test_server_strict_level_keeps_the_syntax_for_an_unconstrainable_tool(
-    monkeypatch,
+    parameters, monkeypatch
 ):
     monkeypatch.setenv("VLLM_ENFORCE_STRICT_TOOL_CALLING", "1")
-    tool = _tool("bad_tool", {"a": {"type": "string", "pattern": "(["}}, strict=None)
+    tool = ChatCompletionToolsParam(
+        type="function", function={"name": "bad_tool", "parameters": parameters}
+    )
     parser = _composed_parser(tool_strict_level="parameter")
     grammar = _request_grammar(parser.adjust_request(_request("required", [tool])))
     assert _is_grammar_accept_string(grammar, _gemma4_call("bad_tool", "x:1"))
+    # The braces come from the syntax-only tag, so a bare value is not a call.
+    assert not _is_grammar_accept_string(
+        grammar, "<|tool_call>call:bad_tool5<tool_call|>"
+    )
 
 
 def test_named_choice_ignores_a_strict_tool_it_does_not_name(monkeypatch):

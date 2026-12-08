@@ -1259,6 +1259,9 @@ def _gemma4_schema_error(schema_json: str) -> str | None:
     return None
 
 
+_GEMMA4_COMPOSITION_KEYWORDS = ("anyOf", "oneOf", "allOf", "$ref")
+
+
 def _gemma4_is_object_schema(schema: Any) -> bool:
     # The braces of a constrained call come from the schema, so a schema that
     # also admits a string, null or any value lets the model write a call the
@@ -1266,6 +1269,11 @@ def _gemma4_is_object_schema(schema: Any) -> bool:
     if not isinstance(schema, dict):
         return False
     schema_type = schema.get("type")
+    if (schema_type is not None or "properties" in schema) and any(
+        keyword in schema for keyword in _GEMMA4_COMPOSITION_KEYWORDS
+    ):
+        # xgrammar lets these override the type and properties beside them.
+        return False
     if schema_type is not None:
         types = schema_type if isinstance(schema_type, list) else [schema_type]
         return bool(types) and all(t == "object" for t in types)
